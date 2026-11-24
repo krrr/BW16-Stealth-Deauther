@@ -16,7 +16,10 @@
 #include "lwip_netconf.h"
 #include "http/HttpServer.h"
 #include "battery.h"
+#include "rf_cal.h"
 #include <WDT.h>
+
+extern "C" uint32_t BOOT_Reason(void);
 
 int ap_channel = 1;
 
@@ -153,6 +156,18 @@ void setup() {
     Serial.begin(115200);
     delay(1000);
     Serial.println("\nBW16 Stealth Deauther init ...");
+    {
+        uint32_t reason = BOOT_Reason();
+        Serial.print("[BOOT] BOOT_Reason=0x");
+        Serial.print(reason, HEX);
+        if (reason & (1u << 20)) Serial.print(" KM4_WDG");
+        if (reason & (1u << 19)) Serial.print(" KM4_SYS");
+        if (reason & (1u << 18)) Serial.print(" BOD");
+        if (reason & (1u << 17)) Serial.print(" KM0_WDG");
+        if (reason & (1u << 16)) Serial.print(" KM0_SYS");
+        if (reason & (1u << 21)) Serial.print(" DSLP");
+        Serial.println();
+    }
 
     loadSettings();
 
@@ -163,6 +178,9 @@ void setup() {
     Serial.print(g_appSettings.ap_ssid);
     Serial.print(", IP: ");
     Serial.println(WiFi.localIP(WLAN1_IDX));
+
+    // 构建期已把 hal_init 里的 SYN part2 / IQK 改成 NOP，这里补做首次校准
+    rfCalInit();
 
     tryRestoreRtcFromBeacons();
 
@@ -203,6 +221,9 @@ void loop() {
 
     // 电池状态轮询与低电量自动深度睡眠保护
     batteryTick();
+
+    // 周期射频校准（构建期已 NOP 掉唤醒路径上的校准，这里按间隔补回）
+    rfCalTick();
 
     // 让出 CPU：配合 tickless 在空闲时进入浅睡眠，同时避免忙轮询
     delay(1);

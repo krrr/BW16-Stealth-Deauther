@@ -102,12 +102,67 @@ wext_set_ap_ssid → rtw_wx_set_ap_essid
 ## 5. IPS（Inactive Power Save）与电源
 
 - `ips_enter`：pwrctrl 状态机 + `rtw_hal_set_hwreg(60, …)` 等，RF 下电。
-- `ips_leave`：**`rtw_reset_drv_sw` + `rtw_hal_init`**（等同重新初始化 HAL）+ 恢复信道
-  （`set_channel_bwmode`）+ 重装组密钥（`rtw_set_key` keyidx 0~3）。
+- `ips_leave`：**`rtw_reset_drv_sw` + `rtw_hal_init`**（等同重新初始化 HAL）。
   **但不会重发 beacon** —— 固件侧 beacon 缓冲若被 IPS 下电清掉，无人补。
+- ⚠️ 「恢复信道 + 重装组密钥」是**有条件的**，不是无条件行为（见 §5.1）。
 - 顺序坑：`wifi_resume_powersave()`（rtw_pm_set IPS=3/LPS=9）只是切回模式参数，
   不会做完整 IPS leave；紧接着调 `rltk_resume_softap` 的 H2C 会卡在唤醒流程。
   **必须先 `wifi_disable_powersave()`（走 `_rtw_pwr_wakeup` 真正拉起 RF）再 resume。**
+
+### 5.1 信道恢复的真实来源：wlan0 与 wlan1 会分叉
+
+反汇编 `application.asm`（`ips_leave` @ `0x0e022728`）：
+
+```asm
+e0227e6: ldr.w r3, [r8, #4]      ; r8 = adapter+0x1070 → 读 adapter+0x1074（mode/state 字段）
+e0227ea: bic.w r3, r3, #4
+e0227ee: cmp   r3, #1
+e0227f0: beq.n e022822           ; ★ 只有该分支才恢复信道
+e0227f2: movs  r2, #0
+e0227f4: movw  r1, #1314         ; 0x522 = cur_bwmode
+e0227fa: bl    rtw_write8        ; 写 0 后直接返回
+...
+e022822: movs  r3, #0            ; ↓ 恢复信道
+e022824: ldrb.w r1, [r5, #1313]  ; 0x521 = cur_channel
+e02282c: bl    set_channel_bwmode
+e022832: ... 循环 0~3 调 rtw_set_key   ; 重装组密钥也只在这条分支
+```
+
+即 `set_channel_bwmode` + `rtw_set_key` **只在 `(adapter[0x1074] & ~4) == 1` 时执行**，
+其他状态（AP / NULL）直接跳到 `e0227f2` 写个 0 就返回，既不恢复信道也不重装密钥。
+
+真正把 RF 调谐回去的是 `rtw_hal_init` → `rtl8721d_hal_init`（`0x0e047ab8`）：
+
+```asm
+e047d34: movw  r2, #7052          ; 0x1b8c
+e047d3a: ldrb  r1, [r4, r2]       ; 读 adapter+0x1b8c 当作信道
+e047d40: bl    rtw_hal_set_chnl_bw ; ★ 无条件按该值重新调谐
+```
+
+**关键：整个 image 里 `movw rX, #7052` 只出现两次，都是 `ldrb` 读，没有任何一处写
+`adapter+0x1b8c`。** 该字段保存的是「该 adapter 初始化时留下的信道」，不是最后一次
+`wext_set_channel` 设的信道（后者写的是 `adapter+0x521`，见 `rtw_wx_set_freq` @
+`0x0e03d4dc` 的 `e03d526: strb.w r5, [r4, #1313]`）。
+
+由此得到 AP-on-wlan1 并发模式下的实际行为：
+
+| 调用 | 作用 adapter | `ips_leave` 分支 | RF 最终信道 |
+|---|---|---|---|
+| `wifi_disable_powersave()`（SDK 固定接口，内部 `wext_disable_powersave(WLAN0_NAME)`） | **wlan0** | wlan0 从未做 STA 连接 → 走「跳过」分支 | **wlan0 的 `0x1b8c` = 初始信道 = 1** |
+| `resumeSoftAP()` 走完整恢复 | wlan1 | —— | `reattachSoftApConfig()` 里 `wext_set_channel(WLAN1_NAME, ap_channel)` + 模式翻转的 `start_bss_network`（`e01313e` 带 BSS channel 调 `set_channel_bwmode`）显式设回 |
+
+结论：
+
+1. **只做「最小射频唤醒」**（只调 `wifi_disable_powersave()`，不恢复 beacon）时，
+   RF 会被 `rtl8721d_hal_init` 按 wlan0 的初始信道重新调谐 → **强制回到 1 信道**，
+   与 SoftAP 在 wlan1 上的真实信道无关。这是实测现象，不是 bug。
+2. **走完整 AP 恢复**之所以信道正常，是因为 `reattachSoftApConfig()` /
+   `start_bss_network` 显式把信道设回去，而不是 `ips_leave` 恢复的。
+3. 该行为依赖两个隐含前提：wlan0 的 `fw_state` 不是 STA 态、且 `adapter+0x1b8c` 恒为 1。
+   任一前提在未来 SDK 版本变化，`ips_leave` 就可能走 `e022822` 分支恢复到别的信道。
+   → 因此最小唤醒路径**不应假设**信道，应显式 `wext_set_channel(WLAN0_NAME, 1)` 对齐。
+4. 诊断手段：`wext_get_channel`（`0x0e05337c`，走 SIOCGIWFREQ）分别读 `WLAN0_NAME` /
+   `WLAN1_NAME`，预期看到 `wlan0=1`、`wlan1=旧信道` —— 即两份信道记录已经分叉。
 
 ## 6. 诊断日志特征
 

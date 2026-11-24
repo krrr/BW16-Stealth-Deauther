@@ -6,6 +6,7 @@
 #include <wifi_util.h>
 #include <wifi_structures.h>
 #include "rtc_api.h"
+#include "rf_cal.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,6 +39,40 @@ static uint32_t g_last_client_ms = 0;      // 最后一次检测到客户端的�
 static uint32_t g_last_poll_ms = 0;        // 客户端轮询节流
 static uint32_t g_wake_at_ms = 0;          // DUTY_SLEEP 唤醒时刻（millis 时间轴）
 static bool g_schedule_empty_warned = false; // 已提示"调度开启但未选小时"
+static volatile bool g_in_sleep_chunk = false;     // 当前正处于 tickless 分块 delay 中
+static volatile uint32_t g_chunk_wake_count = 0;   // 单次 delay 期间经历的 tickless 唤醒次数
+static volatile uint32_t g_chunk_sleep_count = 0;  // 单次 delay 期间进入 sleep hook 的次数
+static const uint32_t SLEEP_REARM_MS = 50;         // 若中途被提前唤醒、需二次进睡时的兜底超时
+
+// 拦截挂起中断
+static uint32_t apPsSleepHook(unsigned int expected_idle_time, void *param) {
+    (void)expected_idle_time;
+    (void)param;
+    if (g_in_sleep_chunk) {
+        // 若进入 __wfe() 前已有使能的 NVIC 中断挂起，__wfe() 会 <1ms 立刻穿透，
+        // 导致 KM4 紧接着跌入 idle __wfi() 时被 KM0 异步门控时钟。
+        // 这里提前返回 0 中止本次 SOCPS_SleepCG()，等开中断把挂起中断处理完再睡。
+        uint32_t pend0 = *(volatile uint32_t *)0xE000E200u & *(volatile uint32_t *)0xE000E100u;
+        uint32_t pend1 = *(volatile uint32_t *)0xE000E204u & *(volatile uint32_t *)0xE000E104u;
+        if ((pend0 | pend1) != 0u) {
+            return 0;
+        }
+        g_chunk_sleep_count++;
+    }
+    return 1;
+}
+
+// SOCPS_SleepCG() 在发 IPC 给 KM0 前会把 max_sleep_time 清 0；
+// 若 delay() 期间因提前唤醒或 32kHz 步进误差需要再次进睡，没有重装就会导致 KM0 永不唤醒而触发 WDT。
+static uint32_t apPsWakeupHook(unsigned int expected_idle_time, void *param) {
+    (void)expected_idle_time;
+    (void)param;
+    if (g_in_sleep_chunk) {
+        g_chunk_wake_count++;
+        pmu_set_max_sleep_time(SLEEP_REARM_MS);
+    }
+    return 1;
+}
 
 static const uint32_t CLIENT_POLL_INTERVAL_MS = 2000;
 static const uint32_t SLEEP_CHUNK_MS = 2000;
@@ -98,9 +133,15 @@ static void printWakelockStatus(const char *tag) {
 static void suspendSoftAP() {
     if (g_suspended) return;
 
-    wifi_enable_powersave();
+    // 睡眠前抓一份 IQK 写过的 BB 寄存器，唤醒后写回，省掉重算 IQK 的 106ms
+    rfCalSnapshotBb();
+    // 先停 SoftAP beacon 并踢掉客户端，再允许 IPS 省电，避免二者交叉操作驱动状态
     wifi_suspend_softap();  // 内部会踢掉所有客户端然后调用rltk_suspend_softap
+    wifi_enable_powersave();
     g_suspended = true;
+
+    // 校准数据留存探针：记录挂起瞬间 dm 里的 IQK 状态
+    rfCalDumpState("suspend");
 
     // printWakelockStatus("suspendSoftAP");
 }
@@ -139,8 +180,8 @@ static void remountSoftAPBeacon() {
     int ret_master = wext_set_mode(WLAN1_NAME, RTW_MODE_MASTER);
 #if AP_PS_DEBUG
     Serial.print("[APPowerSave] remount: mode->INFRA ret=");
-    Serial.println(ret_infra);
-    Serial.print("[APPowerSave] remount: mode->MASTER ret=");
+    Serial.print(ret_infra);
+    Serial.print(", mode->MASTER ret=");
     Serial.println(ret_master);
 #endif
 
@@ -154,6 +195,7 @@ static void resumeSoftAP() {
     Serial.println("[APPowerSave] start resume SoftAP");
     uint32_t resume_t0 = millis();
 #endif
+
     //  - 方案（rltk_resume_softap + WiFi.apbegin）：apbegin 内部重复走 wext_set_mode
     //    的 beacon 挂载，会长时间假死（apActivate 的 20s 轮询超时）；
     //  - 方案（rltk_reattach_softap_in_concurrent_mode）：rltk_wlan_start(1) 重开
@@ -164,25 +206,65 @@ static void resumeSoftAP() {
     // 不会在 SoftAP 挂起后先做完整的 IPS leave；紧接着的 rltk_resume_softap H2C 会卡在
     // 驱动唤醒流程。wifi_disable_powersave() 会走 _rtw_pwr_wakeup 把 RF 真正拉起，
     // 恢复 AP 后再重新使能 powersave，避免卡死并恢复 beacon。
+#if AP_PS_DEBUG
+    // 固件就绪探测：0x40080080 的 bit6 就是 rtl8721d_FirmwareDownload 里轮询的那一位。
+    // 唤醒前若已是 1，说明固件没被停掉，FirmwareDownload 首次轮询即返回，耗时可忽略；
+    // 若为 0，则它会 DelayUs(100) 轮询最多 1000 次（上限 100ms）。
+    {
+        uint32_t fw_st = *(volatile uint32_t *)0x40080080;
+        Serial.print("[APPowerSave] fw_ready(0x40080080.bit6)=");
+        Serial.println((fw_st >> 6) & 1);
+    }
+#endif
+
     if (wifi_disable_powersave() != RTW_SUCCESS) {
         Serial.println("[APPowerSave] disable powersave failed, skip softap resume");
         return;
     }
 #if AP_PS_DEBUG
-    Serial.println("[APPowerSave] called disable_powersave");
+    uint32_t t_after_ps = millis();
+    Serial.print("[APPowerSave] disable_powersave done in ");
+    Serial.print(t_after_ps - resume_t0);
+    Serial.println(" ms");
 #endif
 
+    // 校准数据留存探针：此时 ips_leave / rtw_hal_init 已跑完，
+    // 对比 boot 与 resume 两次快照即可判断 IQK 结果是否被清掉
+    rfCalDumpState("resume");
+
+    // PHY 重初始化把 IQK 写进 BB/RF 的值刷回了默认，这里用休眠前的快照写回去。
+    // 必须早于后续任何发包动作。
+    // pre-restore 用来确认"hal_init 确实覆盖了 IQK 系数"这个前提：
+    // 如果这里就显示 0 处不一致，说明模型错了（快照/恢复本身没必要）。
+    rfCalVerify("pre-restore");
+    rfCalRestoreBb();
+    rfCalVerify("post-restore");   // 确认写回真的落地（前几次唤醒才打印）
+
     int ret = rltk_resume_softap(WLAN1_NAME);
+
+#if AP_PS_DEBUG
+    uint32_t t_after_resume = millis();
+#endif
 
     if (ret == 0) {
         // rltk_resume_softap 不会重新下发 beacon 帧/重建安全上下文，
         // 模式翻转重新挂载 beacon + 重建 WPA2 上下文 + 直清固件 beacon 停止位
         remountSoftAPBeacon();
+        // 模式翻转/设信道会重写一批 BB/RF（0x950、0xA20~0xA2C、0xD2C、0x1060…）。
+        // 这里再比一次，用来判断"恢复是不是被 remount 冲掉了"——冲掉就该把恢复点后移。
+        rfCalVerify("post-remount");
         g_suspended = false;
 #if AP_PS_DEBUG
+        uint32_t t_end = millis();
         Serial.print("[APPowerSave] AP resumed in ");
-        Serial.print(millis() - resume_t0);
-        Serial.println(" ms");
+        Serial.print(t_end - resume_t0);
+        Serial.print(" ms  [ips_leave(RF/QK)=");
+        Serial.print(t_after_ps - resume_t0);
+        Serial.print(" | resume_softap=");
+        Serial.print(t_after_resume - t_after_ps);
+        Serial.print(" | remount_beacon=");
+        Serial.print(t_end - t_after_resume);
+        Serial.println("]");
 #endif
     } else {
         Serial.print("[APPowerSave] SoftAP resume failed");
@@ -193,6 +275,7 @@ static void resumeSoftAP() {
 void apPowerSaveInit() {
     pmu_acquire_wakelock(PMU_OS);
     pmu_set_sleep_type(SLEEP_CG); // KM4 采用 Clock Gating 浅睡眠，不掉电、不关 RAM、中断即刻恢复
+    pmu_register_sleep_callback(PMU_DEV_USER_BASE, apPsSleepHook, NULL, apPsWakeupHook, NULL);
     // 在wifi初始化之后再启用省电模式
     if (wifi_enable_powersave() != RTW_SUCCESS) {
         Serial.println("[APPowerSave] wifi_enable_powersave() failed!");
@@ -281,6 +364,7 @@ static void enterDutySleep(uint32_t now) {
     Serial.print((g_wake_at_ms - now) / 1000);
     Serial.println("s");
     Serial.flush();
+    delay(2); // 等待硬件 UART TX FIFO 移出完毕，避免刚进 __wfe() 就被串口中断唤醒
 }
 
 // 进入时段休眠：挂起 softAP，睡到下一个允许小时起点
@@ -289,6 +373,7 @@ static void enterScheduleOff() {
     g_state = ApPowerSaveState::SCHEDULE_OFF;
     Serial.println("[APPowerSave] -> SCHEDULE_OFF");
     Serial.flush();
+    delay(2);
 }
 
 // 恢复 AP 并开启新的占空比窗口
@@ -350,6 +435,29 @@ static void tickActive() {
     }
 }
 
+static void sleepTicklessChunk(uint32_t sleep_ms) {
+    g_chunk_wake_count = 0;
+    g_chunk_sleep_count = 0;
+    g_in_sleep_chunk = true;
+    // +10ms 裕量覆盖 32kHz missing_tick 折算误差，避免刚好少算 1~2ms 导致二次进睡
+    pmu_set_max_sleep_time(sleep_ms + 10);
+    pmu_release_wakelock(PMU_OS);
+
+    delay(sleep_ms);
+
+    pmu_acquire_wakelock(PMU_OS);
+    g_in_sleep_chunk = false;
+    pmu_set_max_sleep_time(0);
+#if AP_PS_DEBUG
+    if (sleep_ms >= SLEEP_CHUNK_MS) {
+        Serial.print("[APPowerSave] SLEEP_CHUNK_MS wake at ");
+        Serial.print(millis());
+        Serial.println(", still alive");
+        Serial.flush();
+    }
+#endif
+}
+
 static void tickDutySleep() {
     uint32_t now = millis();
     uint32_t remaining = g_wake_at_ms - now;
@@ -373,20 +481,7 @@ static void tickDutySleep() {
     }
     if (sleep_ms == 0) return;  // 已到攻击时刻，立即交由 attackerTick 发包
 
-    pmu_set_max_sleep_time(sleep_ms);
-    pmu_release_wakelock(PMU_OS);
-
-    delay(sleep_ms);
-
-    pmu_acquire_wakelock(PMU_OS);
-#if AP_PS_DEBUG
-    if (sleep_ms >= SLEEP_CHUNK_MS) {
-        Serial.print("[APPowerSave] SLEEP_CHUNK_MS wake at ");
-        Serial.print(millis());
-        Serial.println(", still alive");
-        Serial.flush();
-    }
-#endif
+    sleepTicklessChunk(sleep_ms);
 }
 
 // 分时段关闭
@@ -425,20 +520,7 @@ static void tickScheduleOff() {
     }
     if (chunk_ms == 0) return;  // 已到攻击时刻，立即交由 attackerTick 发包
 
-    pmu_set_max_sleep_time(chunk_ms);
-    pmu_release_wakelock(PMU_OS);
-
-    delay(chunk_ms);
-
-    pmu_acquire_wakelock(PMU_OS);
-#if AP_PS_DEBUG
-    if (chunk_ms >= SLEEP_CHUNK_MS) {
-        Serial.print("[APPowerSave] SLEEP_CHUNK_MS wake at ");
-        Serial.print(millis());
-        Serial.println(", still alive");
-        Serial.flush();
-    }
-#endif
+    sleepTicklessChunk(chunk_ms);
 }
 
 // 主入口，由main调用

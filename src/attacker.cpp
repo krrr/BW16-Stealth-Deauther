@@ -12,6 +12,7 @@
 #include "settings.h"
 #include "wifi_drv.h"
 #include "wdt_api.h"
+#include "rf_cal.h"
 
 #include "FreeRTOS.h"
 #include "timers.h"
@@ -41,6 +42,7 @@ static volatile int s_attack_suspend_count = 0; // 挂起嵌套计数（>0 时�
 // === 信道跟踪状态 ===
 static uint32_t g_last_track_ms = 0;            // 上次核查时间戳（millis）
 // 搜寻优先信道列表：常用信道优先（1/6/11），然后其余 2.4GHz 信道
+// TODO: 支持 5GHz 频段目标信道搜寻（36~165）
 static const uint8_t CH_TRACK_PRIORITY[] = { 1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13 };
 static const int CH_TRACK_PRIORITY_COUNT = sizeof(CH_TRACK_PRIORITY) / sizeof(CH_TRACK_PRIORITY[0]);
 static void runChannelTrack();
@@ -84,6 +86,12 @@ static void minimalRadioWake() {
     if (wifi_disable_powersave() != RTW_SUCCESS) {
         Serial.println("[ATTACK] minimal wake: wifi_disable_powersave failed");
     }
+    // 每次 wifi_disable_powersave() 都会走 ips_leave -> rtl8721d_hal_init，
+    // 而构建期补丁把 hal_init 里的 IQK 改成了 NOP —— 也就是 IQK 写进 BB/RF 的
+    // 补偿系数会被刷回默认值，且没有代码写回去。有可能导致信号劣化甚至发出去收不到
+    rfCalRestoreBb();
+    // 最小唤醒路径的取证：只在开机头几次调用里读回比对，之后自关闭
+    rfCalVerifyMinWake();
     // 睡眠前即使切换到非1的信道，恢复后还是1信道
     ap_channel = 1;
 }
@@ -211,6 +219,7 @@ void attackerTick() {
 
     uint32_t now = millis();
 
+    // 该程序几乎不可能连续运行那么久，此处不考虑 millis() 溢出问题
     if (now < g_next_fire_ms) {
         return;
     }

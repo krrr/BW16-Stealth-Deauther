@@ -2,7 +2,9 @@ param(
     [switch]$Upload,
     [switch]$Monitor,
     [switch]$Ota,
-    [string]$OtaIp = "192.168.4.1"
+    [string]$OtaIp = "192.168.4.1",
+    [string]$Port = "COM6",
+    [switch]$SkipOtaFix
 )
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -24,6 +26,17 @@ if ($Upload) {
     pio run
 }
 if ($LASTEXITCODE -ne 0) { exit 1 }
+
+# 串口烧录只写 OTA1(0x08006000)，而 bootloader 优先启动 OTA2(0x08106000)。
+# OTA2 里只要还留着有效镜像头，板子就会一直跑老固件（表现为新代码怎么烧都不生效）。
+# 所以烧完顺手把 OTA2 的镜像头擦掉，强制它回落到 OTA1。
+if ($Upload -and -not $SkipOtaFix) {
+    Write-Host "`n=== 3.5 Invalidate OTA2 slot (force boot from OTA1) ===" -ForegroundColor Cyan
+    python (Join-Path (Join-Path $root "scripts") "invalidate_ota2.py") $Port
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[WARN] OTA2 invalidate failed - board may still boot the OLD image!" -ForegroundColor Yellow
+    }
+}
 
 if ($Ota) {
     Write-Host "`n=== 4. Upload OTA firmware ===" -ForegroundColor Cyan

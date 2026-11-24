@@ -21,7 +21,12 @@ static inline void safe_mac_cpy(void* dest, const void* src) {
 void wifi_tx_raw_frame(void* frame, size_t length) {
   // 调用 AmebaD 官方 SDK 提供的管理帧发送函数
   // 似乎官方新版SDK系新增了，不用再采取逆向工程手段了。 https://tesa-klebeband.github.io/making-raw-802-11-frame-injection-possible-on-an-rtl8720dn
-  wext_send_mgnt(WLAN0_NAME, (char*)frame, length, 0);
+  // flags=2 (bit1): 等待 TX 完成（最多 20ms），避免异步发送未完成就被切信道或 ips_enter() 断电
+  int ret = wext_send_mgnt(WLAN0_NAME, (char*)frame, length, 2);
+  if (ret < 0) {
+    Serial.print("[TX] wext_send_mgnt failed, ret=");
+    Serial.println(ret);
+  }
 }
 
 
