@@ -74,6 +74,11 @@ void phy_syn_calibrate_part2_8721d(int *dm);
 void odm_set_bb_reg(int *dm, unsigned int addr, unsigned int mask, unsigned int val);
 unsigned int odm_get_bb_reg(int *dm, unsigned int addr, unsigned int mask);
 
+// SDK 闭源 lib_wlan.a 导出符号：用于在混杂监听期间对齐 sitesurvey_cmd_hdl 的基带增益与 PHYDM 开关
+void odm_write_dig(int *dm, uint8_t igi);
+int rtw_phydm_ability_ops(void *padapter, int ops, uint32_t ability);
+int rtw_odm_adaptivity_needed(void *padapter);
+
 // RF 寄存器读写。RF 与 BB 是两套地址空间，比 BB 多一个 path 参数：
 //   odm_set_rf_reg(dm, path, addr, mask, val) -> rtw_hal_write_rfreg(adapter, path, addr, mask, val)
 //   odm_get_rf_reg(dm, path, addr, mask)      -> rtw_hal_read_rfreg(adapter, path, addr, mask)
@@ -92,22 +97,32 @@ static uint32_t s_dueMs    = 0;
 static uint32_t s_lastCost = 0;
 static bool     s_ready    = false;
 
-// 按 SDK 内部的指针链取 dm：rltk_wlan_info[idx].dev->priv->padapt->HalData + 0x23C8
+// 按 SDK 内部的指针链取 adapter / dm：rltk_wlan_info[idx].dev->priv->padapt->HalData + 0x23C8
 // （与 rtw_hal_dpk_off / rtl8721d_hal_init 内部的取值方式一致）
-static int rfCalDmOf(int idx) {
+void *rfCalGetWlanAdapter(int idx) {
+    if (idx < 0 || idx >= 2) return nullptr;
+
     void *dev = rltk_wlan_info[idx].dev;
-    if (!dev) return 0;
+    if (!dev) return nullptr;
 
     void *priv = *(void **)((unsigned char *)dev + 16);   // struct net_device::priv
-    if (!priv) return 0;
+    if (!priv) return nullptr;
 
-    void *adapter = *(void **)priv;                        // rtw_netdev_priv_indicator::padapt
+    return *(void **)priv;                                 // rtw_netdev_priv_indicator::padapt
+}
+
+int rfCalGetWlanDm(int idx) {
+    void *adapter = rfCalGetWlanAdapter(idx);
     if (!adapter) return 0;
 
     uint32_t hal = *(uint32_t *)((unsigned char *)adapter + RF_CAL_OFF_HALDATA);
     if (hal < 0x10000000) return 0;                        // 明显不是 SRAM 指针，放弃
 
     return (int)(hal + RF_CAL_OFF_PHYDM);
+}
+
+static int rfCalDmOf(int idx) {
+    return rfCalGetWlanDm(idx);
 }
 
 bool rfCalReady() {
@@ -519,4 +534,56 @@ void rfCalTick() {
     Serial.print("[RFCal] periodic calibration ");
     Serial.print(s_lastCost);
     Serial.println(" ms");
+}
+
+void PromiscScanGainGuard::capture() {
+    adapter_ = rfCalGetWlanAdapter(0);
+    dm_ = (int *)rfCalGetWlanDm(0);
+    if (!adapter_ || !dm_) return;
+
+    saved_igi_ = (uint8_t)odm_get_bb_reg(dm_, 0xC50u, 0x7Fu);
+    saved_ability_ = (uint32_t)rtw_phydm_ability_ops(adapter_, ABILITY_GET, 0);
+    captured_ = true;
+}
+
+void PromiscScanGainGuard::apply() {
+    if (!captured_) return;
+
+    // 关闭全部 PHYDM 动态调节（如 DIG / CCK_PD），若区域需要则仅保留 adaptivity (0x2000)
+    rtw_phydm_ability_ops(adapter_, ABILITY_CLEAR_ALL, 0);
+    uint32_t active_ability = 0;
+    if (rtw_odm_adaptivity_needed(adapter_)) {
+        active_ability = ODM_BB_ADAPTIVITY;
+        rtw_phydm_ability_ops(adapter_, ABILITY_SET_BITS, active_ability);
+    }
+
+    // 直接调用 odm_write_dig 更新 0xC50/0x850 与 cur_ig_value，避免覆盖 SetHwReg(0x34) 的内部备份
+    odm_write_dig(dm_, SCAN_INITIAL_GAIN);
+    applied_ = true;
+
+    if (verbose_) {
+        Serial.print("[SNIFF] Scan gain applied: igi 0x");
+        Serial.print(saved_igi_, HEX);
+        Serial.print(" -> 0x");
+        Serial.print(SCAN_INITIAL_GAIN, HEX);
+        Serial.print(", ability 0x");
+        Serial.print(saved_ability_, HEX);
+        Serial.print(" -> 0x");
+        Serial.println(active_ability, HEX);
+    }
+}
+
+void PromiscScanGainGuard::restore() {
+    if (!applied_) return;
+    applied_ = false;
+
+    rtw_phydm_ability_ops(adapter_, ABILITY_SET, saved_ability_);
+    odm_write_dig(dm_, saved_igi_);
+
+    if (verbose_) {
+        Serial.print("[SNIFF] Scan gain restored: igi=0x");
+        Serial.print(saved_igi_, HEX);
+        Serial.print(", ability=0x");
+        Serial.println(saved_ability_, HEX);
+    }
 }

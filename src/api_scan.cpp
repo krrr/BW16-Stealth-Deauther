@@ -10,6 +10,7 @@
 #include "utils.h"
 #include "wdt_api.h"
 #include "attacker.h"
+#include "rf_cal.h"
 
 
 #define SCAN_TIMEOUT_MS 15000  // 一般10秒内就好了
@@ -466,6 +467,8 @@ static void deviceSniffCallback(unsigned char* buf, unsigned int len, void* user
     }
 }
 
+// PromiscScanGainGuard 已移至 include/rf_cal.h（与信道跟踪共用）
+
 void handleDeviceScanApi(HttpClient& client) {
     if (g_scan_session != nullptr) {
         client.sendJsonFail("another scan is already running");
@@ -527,6 +530,9 @@ void handleDeviceScanApi(HttpClient& client) {
         delay(SWITCH_CH_DELAY_MS);
     }
 
+    PromiscScanGainGuard scanGainGuard;
+    scanGainGuard.capture();
+
     // 启用混杂模式
     if (wifi_set_promisc(RTW_PROMISC_ENABLE_2, deviceSniffCallback, 1) != RTW_SUCCESS) {
         client.sendJsonFail("failed to set promisc mode");
@@ -534,6 +540,7 @@ void handleDeviceScanApi(HttpClient& client) {
         g_scan_session = nullptr;
         return;
     }
+    scanGainGuard.apply();
 
     // 发送 SSE 头部
     client.sendSseHeader();
@@ -597,6 +604,7 @@ void handleDeviceScanApi(HttpClient& client) {
 
     wifi_set_promisc(RTW_PROMISC_DISABLE, NULL, 1);
     delay(50);  // 确保callback都执行完毕了
+    scanGainGuard.restore();
 
     Serial.print("[SNIFF] Scan done, device_count="); Serial.print(g_device_count);
     Serial.print(" ap_rssi="); Serial.println(g_scan_session->ap_rssi);

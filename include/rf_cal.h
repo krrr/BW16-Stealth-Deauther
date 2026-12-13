@@ -43,6 +43,12 @@ uint32_t rfCalLastCostMs();
 /** 是否已成功取到校准上下文（dm） */
 bool rfCalReady();
 
+/** 获取指定接口索引（0=wlan0, 1=wlan1）的驱动 adapter 指针，未就绪返回 nullptr */
+void *rfCalGetWlanAdapter(int idx);
+
+/** 获取指定接口索引对应的 phydm 上下文指针（强转为 int），未就绪返回 0 */
+int rfCalGetWlanDm(int idx);
+
 /**
  * 打印 dm 里的校准状态快照，用于确认跨 IPS 是否留存。
  * 内容包括：halrf_cmn_info 标志位、当前 IQK 矩阵、每信道表有效性字节。
@@ -79,3 +85,40 @@ int rfCalVerify(const char *tag);
 
 /** 同上，但走独立预算（只在前 3 次最小唤醒里打印，不拖慢攻击路径） */
 int rfCalVerifyMinWake();
+
+/**
+ * 混杂模式期间对齐内置 AP 扫描的基带增益（IGI=0x1E）与 PHYDM 动态调节开关，
+ * 并在退出监听后立即恢复扫描前的 IGI 与 support_ability。
+ */
+class PromiscScanGainGuard {
+public:
+    explicit PromiscScanGainGuard(bool verbose = true) : verbose_(verbose) {}
+    ~PromiscScanGainGuard() { restore(); }
+    PromiscScanGainGuard(const PromiscScanGainGuard&) = delete;
+    PromiscScanGainGuard& operator=(const PromiscScanGainGuard&) = delete;
+
+    // 必须在 wifi_set_promisc(ENABLE) 之前调用：promisc_set_enable 会把 0xC50 改写为 0x30
+    void capture();
+
+    // 在 wifi_set_promisc(ENABLE) 成功后调用：复现 sitesurvey_cmd_hdl 的增益设置
+    void apply();
+
+    // 必须在 wifi_set_promisc(DISABLE) 之后调用，避免被 promisc_set_enable(0) 的恢复逻辑覆盖
+    void restore();
+
+private:
+    static constexpr int ABILITY_CLEAR_ALL = 0;
+    static constexpr int ABILITY_SET_BITS  = 1;
+    static constexpr int ABILITY_SET       = 5;
+    static constexpr int ABILITY_GET       = 6;
+    static constexpr uint32_t ODM_BB_ADAPTIVITY = 0x2000u;
+    static constexpr uint8_t  SCAN_INITIAL_GAIN = 0x1Eu;
+
+    void *adapter_ = nullptr;
+    int *dm_ = nullptr;
+    uint8_t saved_igi_ = 0x20u;
+    uint32_t saved_ability_ = 0;
+    bool captured_ = false;
+    bool applied_ = false;
+    bool verbose_ = true;
+};

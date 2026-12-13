@@ -524,7 +524,14 @@ static bool listenForBeacon(const uint8_t* target_bssid, uint8_t channel, uint32
     g_track_found_channel = 0;
 
     wext_set_channel(WLAN0_NAME, channel);
-    wifi_set_promisc(RTW_PROMISC_ENABLE_2, channelTrackCallback, 1);
+
+    PromiscScanGainGuard scanGainGuard(false);
+    scanGainGuard.capture();
+
+    if (wifi_set_promisc(RTW_PROMISC_ENABLE_2, channelTrackCallback, 1) != RTW_SUCCESS) {
+        return false;
+    }
+    scanGainGuard.apply();
 
     for (uint32_t ms = 0; ms < dwell_ms; ms += 10) {
         delay(10);
@@ -532,6 +539,7 @@ static bool listenForBeacon(const uint8_t* target_bssid, uint8_t channel, uint32
     }
 
     wifi_set_promisc(RTW_PROMISC_DISABLE, NULL, 1);
+    scanGainGuard.restore();
     return g_track_beacon_found;
 }
 

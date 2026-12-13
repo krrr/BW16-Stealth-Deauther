@@ -36,7 +36,7 @@
 | --- | --- |
 | `scripts/make_ota_bin.py` | 构建期把 `rtl8721d_hal_init` 里的 IQK `bl` 改成 `nop.n; nop.n`，生成 OTA 并同步回 tools 目录 |
 | `scripts/extract_iqk_bb_regs.py` | 静态分析工具：提取 IQK 链上所有 `odm_set_bb_reg` 目标寄存器（支持 `bl/blx/b.w`） |
-| `scripts/invalidate_ota2.py` | 擦 OTA2 镜像头，强制 bootloader 回落 OTA1（UART 烧录前/曾用 OTA 时必须处理） |
+| `scripts/invalidate_ota2.py` | 用 `0x27` 只读探测 OTA2 镜像头签名，仅当它仍有效（= 当前从 2 号槽启动）才擦该页，否则跳过；擦后复读校验 |
 | `scripts/check_flashed_image.py` | 读回板内 image2 校验和，核对 `.pio`、tools、板内镜像一致 |
 | `scripts/serial_capture.py` | 串口抓包（支持 `--reset` RTS 复位） |
 | `src/rf_cal.cpp` / `include/rf_cal.h` | 运行期校准调度（`360s`）+ BB/RF 快照恢复 + 读回校验 `rfCalVerify` |
@@ -71,7 +71,7 @@
 
 1. **射频挂起期间禁止校准**：`DUTY_SLEEP` 期间访问 BB/RF 会直接挂死触发 WDT，`rfCalTick()` 必须判 `!apPowerSaveIsSuspended()`；也不要用 `apPowerSaveHold()` 拉起整机。
 2. **`minimalRadioWake()` 必须调用 `rfCalRestoreBb()`**：攻击最小唤醒路径不经过 `resumeSoftAP()`，漏调会导致发出的 deauth 帧对端无法解调。
-3. **OTA2 抢启动与 tools 镜像未同步**：`BOOT_FLASH_OTA_Select()` 优先从 OTA2（`0x08106000`）启动，若板子曾 OTA 过需用 `scripts/invalidate_ota2.py COM6` 擦除 OTA2 头；烧录后建议用 `scripts/check_flashed_image.py COM6` 确认校验和。
+3. **OTA2 抢启动与 tools 镜像未同步**：`BOOT_FLASH_OTA_Select()` 优先从 OTA2（`0x08106000`）启动，若板子曾 OTA 过需用 `scripts/invalidate_ota2.py COM6` 处理（脚本会先只读探测镜像头签名，OTA2 已失效时直接跳过擦除，不再无谓擦写 flash；`--check` 只报告状态，`--force` 强制擦）；烧录后建议用 `scripts/check_flashed_image.py COM6` 确认校验和。
 4. **`application.axf` 不带补丁**：补丁只打在 `km0_km4_image2.bin` / `ota_all.bin` 上。
 
 ---
